@@ -23,7 +23,11 @@ typedef ServerConfig = {
 	/** Max header size in bytes (default: 8192) */
 	?maxHeaderSize:Int,
 
-	/** Max size of a `Transfer-Encoding: chunked` request body in bytes (default: 256 MiB); larger bodies close the connection */
+	/**
+	 * Max request body size in bytes (default: 256 MiB). A larger `Content-Length` gets 413 before any
+	 * body memory is reserved; a larger chunked body closes the connection. A body within the limit is
+	 * allocated in full when its header arrives, so set this to what the application needs.
+	 */
 	?maxBodySize:Int,
 
 	/** Receive buffer size (default: 4096) */
@@ -31,6 +35,12 @@ typedef ServerConfig = {
 
 	/** Keep-alive timeout in ms (default: 15000) */
 	?keepAliveTimeout:Int,
+
+	/**
+	 * Read timeout in ms (default: 15000). The whole request header must arrive within it, and each
+	 * read of a request body must make progress within it; else the connection gets 408 and is closed.
+	 */
+	?readTimeout:Int,
 
 	/** Max requests per connection (default: 1000) */
 	?maxRequestsPerConnection:Int,
