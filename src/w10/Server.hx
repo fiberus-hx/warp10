@@ -452,7 +452,7 @@ class Server {
 		if (method == null)
 			return null;
 		// This server speaks HTTP/1.x only, and it must read each request in one way only.
-		if ((httpVersion != "HTTP/1.1" && httpVersion != "HTTP/1.0") || !headersWellFormed(lines))
+		if ((httpVersion != "HTTP/1.1" && httpVersion != "HTTP/1.0") || !headersWellFormed(headerBuf, headerEnd))
 			return null;
 
 		// Split URL into path and query string
@@ -474,7 +474,7 @@ class Server {
 		req.port = clientPort;
 
 		// Parse headers (skip line 0 which is the request line)
-		Http.parseHeaders(headerStr, 1, req.headers);
+		Http.parseHeaderLines(lines, 1, req.headers);
 
 		// Parse query string (URL-decoded)
 		if (queryStr.length > 0) {
@@ -545,38 +545,17 @@ class Server {
 	}
 
 	/**
-	 * Check the header lines of a request (RFC 9112 section 5). False for each form that a proxy in
-	 * front and this server could read in two ways: a line without a colon, a name that is not a
-	 * token (this includes a space before the colon, and a folded line), a control character in a
-	 * value (a bare CR or LF), and a second Content-Length or Transfer-Encoding.
+	 * Check the header lines of a request (RFC 9112 section 5): false for each form that a proxy in
+	 * front and this server could read in two ways (the rules: lib/w10_http.h). `end` is where the
+	 * final CR LF CR LF starts.
+	 *
+	 * In C because it reads each header byte of each request. A Haxe loop over the bytes cost about
+	 * 3 % of CPU, and at 16,384 connections 13 % of the plaintext throughput: a fiber that stops at
+	 * a GC safepoint in the middle of its request waits behind the other fibers of its carrier, and
+	 * the request's objects are promoted (measured 2026-11-12, FrameworkBenchmarks fiberus-warp10).
 	 */
-	static function headersWellFormed(lines:Array<String>):Bool {
-		var framing = 0; // bit 1: Content-Length seen, bit 2: Transfer-Encoding seen
-		for (n in 1...lines.length) {
-			var line = lines[n];
-			var colon = line.indexOf(":");
-			if (colon <= 0)
-				return false;
-			for (i in 0...colon) {
-				var c = line.charCodeAt(i);
-				// token characters: letters, digits and  ! # $ % & ' * + - . ^ _ ` | ~
-				var token = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 33 || (c >= 35 && c <= 39) || c == 42
-					|| c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126;
-				if (!token)
-					return false;
-			}
-			for (i in colon + 1...line.length) {
-				var c = line.charCodeAt(i);
-				if ((c < 32 && c != 9) || c == 127)
-					return false;
-			}
-			var name = line.substring(0, colon).toLowerCase();
-			var bit = name == "content-length" ? 1 : name == "transfer-encoding" ? 2 : 0;
-			if (framing & bit != 0)
-				return false;
-			framing |= bit;
-		}
-		return true;
+	static inline function headersWellFormed(b:Bytes, end:Int):Bool {
+		return HttpNative.headersWellFormed(b.getData(), end) != 0;
 	}
 
 	/** The size of a chunk from its size line: 1 to 8 hex digits (a chunk extension after ";" is ignored), or -1. */
@@ -787,4 +766,11 @@ private class ConnBuffer {
 		buf.blit(0, buf, n, len - n);
 		len -= n;
 	}
+}
+
+@:include("w10_http.h")
+@:sourceFile("../../lib/w10_http.c")
+private extern class HttpNative {
+	@:native("w10_headers_well_formed")
+	static function headersWellFormed(b:haxe.io.BytesData, end:Int):Int;
 }

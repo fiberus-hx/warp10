@@ -47,8 +47,12 @@ class Http {
 	 * @return The populated header map
 	 */
 	public static function parseHeaders(headerStr:String, startLine:Int = 0, ?into:Map<String, String>):Map<String, String> {
+		return parseHeaderLines(headerStr.split("\r\n"), startLine, into);
+	}
+
+	/** parseHeaders on a header block that is already split at `\r\n` (the server has the lines; a second split costs per request). */
+	public static function parseHeaderLines(lines:Array<String>, startLine:Int = 0, ?into:Map<String, String>):Map<String, String> {
 		var result = into != null ? into : new Map<String, String>();
-		var lines = headerStr.split("\r\n");
 		var i = startLine;
 		while (i < lines.length) {
 			var line = lines[i];
