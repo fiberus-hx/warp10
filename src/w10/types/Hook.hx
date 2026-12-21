@@ -15,21 +15,21 @@ typedef HookFn = (ctx:Context) -> Void;
 /**
  * Supported hook points in the request lifecycle.
  *
- * Execution order for a matched route:
- *   1. OnRequest  — after parse, before route lookup
- *   2. PreHandler — after route match + param population, before handler
+ * Execution order for a matched route (after route lookup and param population):
+ *   1. OnRequest  — first hook chain for the matched route (e.g. CORS, cookies, compression)
+ *   2. PreHandler — after OnRequest, before the route handler (e.g. body parsing, CSRF, auth)
  *   3. OnResponse — after response sent (logging, metrics, cleanup)
  *
  * OnRequest and PreHandler can short-circuit by sending a response.
  * OnResponse always runs (cannot short-circuit).
  */
 enum HookPoint {
-	/** Runs after request parsing, before route lookup.
-	 *  The Context has req/res but route params are NOT yet populated. */
+	/** Runs first for a matched route (after route lookup and param population).
+	 *  Useful for request setup such as CORS, cookies, and compression. */
 	OnRequest;
 
-	/** Runs after a route match is found and params are populated,
-	 *  but before the route handler executes. */
+	/** Runs after OnRequest hooks and before the route handler executes.
+	 *  Useful for body parsing, CSRF checks, and route-level auth. */
 	PreHandler;
 
 	/** Runs after the response has been sent to the client.

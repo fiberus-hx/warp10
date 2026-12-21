@@ -17,7 +17,7 @@ typedef ServerConfig = {
 	/** Service name */
 	?serviceName:String,
 
-	/** Number of accept threads (default: number of CPU cores) */
+	/** Number of accept threads (default: 4, capped by worker thread count) */
 	?acceptThreads:Int,
 
 	/** Max header size in bytes (default: 8192) */
