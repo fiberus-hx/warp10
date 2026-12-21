@@ -1,5 +1,5 @@
 
-![Alt text](./assets/header_wide.png "Warp10")
+![Warp10](./assets/header_wide.png "Warp10")
 
 ---
 > [!CAUTION]
@@ -8,24 +8,25 @@
 
 **Blazing-fast web framework for Fiberus -- the fiber-native Haxe target**
 
-W10 is a high-performance HTTP framework designed from the ground up for the [Fiberus](https://github.com/fiberus-hx/fiberus) runtime. It lets you write clean, synchronous-style handlers while leveraging Fiberus' cooperative fibers and io_uring integration to handle thousands of concurrent connections with minimal overhead.
+Warp10 is a high-performance HTTP/1.1 framework designed from the ground up for the [Fiberus](https://github.com/fiberus-hx/fiberus) runtime. It lets you write clean, synchronous-style handlers while leveraging Fiberus' cooperative fibers and io_uring integration to handle thousands of concurrent connections with minimal overhead.
 
 Inspired by **Go Fiber** (for its elegant, zero-async API) and **Fastify** (for its powerful plugin/hook system), Warp10 gives you the best of both worlds:
 - **Go-like simplicity** -- handlers look blocking but suspend automatically on I/O
-- **Fastify-like extensibility** -- lifecycle hooks, encapsulated plugins, decorators
+- **Fastify-like extensibility** -- lifecycle hooks, encapsulated plugins, and a per-request context store
 
 ## Features
 
-- **Fiber-per-connection model** -- each request runs in its own fiber via Fiberus + io_uring; no thread blocking
+- **Fiber-per-connection model** -- each connection runs in its own fiber on the accepting carrier thread via Fiberus + io_uring; no OS thread blocking
 - **Synchronous-style API** -- no `async`/`await`, no callbacks, no promises
-- **Multi-threaded accept** -- `SO_REUSEPORT` distributes connections across worker threads at the kernel level
-- **HTTP/1.1 keep-alive** -- persistent connections with configurable timeouts and max-requests limits
-- **Radix-trie router** -- fast path matching with static, parametric (`:id`), and wildcard (`*`) segments
-- **Compile-time typed parameters** -- handler parameters are extracted from route segments and query strings at compile time via macros, with automatic type conversion and compile-time validation
-- **Plugin system** -- Fastify-style encapsulated scoping (`register`) and flat application (`use`) with three lifecycle hooks: `OnRequest`, `PreHandler`, `OnResponse`
-- **OpenAPI generation** -- route parameter schemas are auto-generated from handler type signatures; enrich with `describe()` for full OpenAPI 3.0.3 specs
-- **13 built-in plugins** -- CORS, compression, cookies, CSRF, form parsing, htmx, multipart uploads, OAuth2, SSE, Swagger/SwaggerUI, static files, and view engine
-- **Structured logging** -- Pino-inspired JSON logger with child bindings and monotonic timestamps
+- **Multi-threaded accept** -- `SO_REUSEPORT` distributes connections across accept threads at the kernel level, binds all listeners before `onReady`, and rejects port conflicts at startup
+- **HTTP/1.1 protocol support** -- keep-alive connections, request pipelining, `Transfer-Encoding: chunked` request decoding, chunked response streaming (`startChunked`/`writeChunk`/`endChunked`/`streamBody`), automatic split-writes for large bodies (> 256 KB), and `Date` headers on every response
+- **Request validation and limits** -- native C header validator (`lib/w10_http.c`) for RFC 9112 smuggling checks, plus configurable header size, body size (`413`), read timeout (`408`), keep-alive timeout, and max-requests-per-connection limits
+- **Radix-trie router** -- fast path matching with static, parametric (`:id`), and wildcard (`*`) segments, prefixed sub-routers (`route()`), all standard HTTP methods (`get`, `post`, `put`, `delete`, `patch`, `head`, `options`, `all`), and registration-time checks for conflicting parameter names
+- **Compile-time typed parameters** -- Haxe macros extract route (`:param`) and query parameters (`String`, `Int`, `Float`, `Bool`, `Null<T>`) with automatic conversion, `400` validation, and compile-time typo detection
+- **Plugin system and lifecycle hooks** -- Fastify-style encapsulated scoping (`register`), flat application (`use`), per-request `ctx.store`, and three lifecycle hooks: `OnRequest`, `PreHandler`, `OnResponse`
+- **OpenAPI 3.0.3 generation** -- route parameter schemas are auto-generated from handler type signatures; enrich with `describe()` and serve interactive docs via `Swagger` and `SwaggerUI`
+- **13 built-in plugins** -- Compress (`gzip`/`deflate`), CORS, Cookie, CSRF, FormBody, Htmx, Multipart, OAuth2, SSE, StaticFiles (with SPA fallback), Swagger, SwaggerUI, and ViewEngine
+- **Structured logging** -- Pino-inspired JSON logger with pre-serialized child bindings, wall-clock timestamps, and monotonic duration timing
 
 
 
@@ -68,7 +69,7 @@ class Main {
 
         // Typed route parameter -- macro extracts `name` from :name at compile time
         app.get("/hello/:name", (ctx:Context, name:String) -> {
-            ctx.log.info("greeting user", {name: name});
+            ctx.info("greeting user", {name: name});
             ctx.text('Hello $name!');
         });
 
@@ -132,8 +133,8 @@ class Main {
 | Plugin | Description |
 |---|---|
 | **Cookie** | Parses `Cookie` headers; provides `get()`, `set()`, `clear()` helpers with all standard cookie attributes |
-| **Compress** | Response compression (deflate) with configurable threshold and compression level |
-| **StaticFiles** | Serves static files from a directory under a configurable URL prefix |
+| **Compress** | Response compression (`gzip` preferred, `deflate` fallback) with configurable threshold and compression level |
+| **StaticFiles** | Serves static files from a directory under a configurable URL prefix with MIME detection, path-traversal protection, and optional SPA fallback (`spa: true`) |
 | **CORS** | Cross-Origin Resource Sharing with preflight handling, origin whitelists, regex/function matchers, and credentials support |
 | **CSRF** | Double Submit Cookie pattern with HMAC-SHA256 token generation and validation |
 | **FormBody** | Parses `application/x-www-form-urlencoded` request bodies with URL decoding |
@@ -171,7 +172,7 @@ Request lifecycle:
                                      │
                            ┌─────────┴─────────┐
                            │  OnRequest hooks   │  ← can short-circuit
-                           ├───────────────────-┤
+                           ├────────────────────┤
                            │  PreHandler hooks  │  ← can short-circuit
                            ├────────────────────┤
                            │  Route handler     │
@@ -186,12 +187,12 @@ Request lifecycle:
                                   close()
 ```
 
-The server spawns multiple accept threads using `SO_REUSEPORT` for kernel-level load balancing. Each accepted connection gets its own lightweight fiber. All socket I/O (`accept`, `recv`, `send`, `poll`) fiber-suspends via io_uring rather than blocking an OS thread.
+The server spawns multiple accept threads using `SO_REUSEPORT` for kernel-level load balancing. Each accepted connection gets its own lightweight fiber on the accepting carrier thread. All socket I/O (`accept`, `recv`, `send`, `poll`) fiber-suspends via io_uring rather than blocking an OS thread.
 
 Hooks are **scoped**: routes registered inside a `register()` block carry exactly the hooks that were active in that scope at registration time, matching Fastify's encapsulation model.
 
 > [!WARNING]
-> Fibers can move across threads! Pay attention dont write the same mutable data from multiple fibers/threads!
+> Fibers can move across threads! Do not write to the same mutable data from multiple fibers or threads without synchronization.
 
 
 ## Configuration
@@ -200,14 +201,16 @@ Pass a `ServerConfig` to the `Warp10` constructor:
 
 ```haxe
 final app = new Warp10({
-    serviceName: "my-api",         // logger service name (default: "warp10")
-    acceptThreads: 4,              // accept thread count (default: CPU core count)
-    maxHeaderSize: 8192,           // max header size in bytes (default: 8192)
-    recvBufferSize: 4096,          // receive buffer size (default: 4096)
-    keepAliveTimeout: 15000,       // keep-alive timeout in ms (default: 15000)
-    maxRequestsPerConnection: 1000,// max requests per connection (default: 1000)
-    backlog: 4096,                 // listen backlog (default: 4096)
-    logging: true,                 // enable structured JSON logging (default: false)
+    serviceName: "my-api",          // logger service name (default: "warp10")
+    acceptThreads: 4,               // accept thread count (default: 4, capped by worker threads)
+    maxHeaderSize: 8192,            // max header size in bytes (default: 8192)
+    maxBodySize: 268435456,         // max request body size in bytes (default: 256 MiB)
+    recvBufferSize: 4096,           // receive buffer size in bytes (default: 4096)
+    keepAliveTimeout: 15000,        // keep-alive timeout in ms (default: 15000)
+    readTimeout: 15000,             // header/body read timeout in ms (default: 15000)
+    maxRequestsPerConnection: 1000, // max requests per connection (default: 1000)
+    backlog: 4096,                  // listen backlog (default: 4096)
+    logging: true,                  // enable structured JSON logging (default: false)
 });
 ```
 
@@ -216,13 +219,15 @@ final app = new Warp10({
 > This is **alpha** software. Core framework, router, plugin system, and all listed plugins are implemented and functional. The API surface may change before a stable release.
 
 ### What works today
-- Multi-threaded HTTP/1.1 server with fiber-per-connection
-- Radix-trie router with typed compile-time parameter extraction
+- Multi-threaded HTTP/1.1 server with fiber-per-connection, keep-alive, pipelining, and chunked transfer encoding
+- Native C RFC 9112 header validation and configurable request size/timeout limits
+- Response chunked streaming and automatic split-writes for large payloads
+- Radix-trie router with typed compile-time parameter extraction and validation
 - Plugin/hook system with Fastify-style encapsulation
-- All 13 built-in plugins (Compress, CORS, Cookie, CSRF, FormBody, Htmx, Multipart, OAuth2, SSE, Swagger, SwaggerUI, StaticFiles, ViewEngine)
+- All 13 built-in plugins (Compress, CORS, Cookie, CSRF, FormBody, Htmx, Multipart, OAuth2, SSE, StaticFiles, Swagger, SwaggerUI, ViewEngine)
 - Structured JSON logging
 - OpenAPI 3.0.3 spec generation with Swagger UI
-![Alt text](./assets/openapi.webp "Warp10")
+![Warp10 OpenAPI / Swagger UI](./assets/openapi.webp "Warp10")
 
 
 ### Roadmap
@@ -233,7 +238,7 @@ final app = new Warp10({
 - [ ] Rate limiting plugin
 - [ ] Session management plugin
 - [ ] Unit test suite
-- [ ] `haxelib.json` for package distribution
+- [ ] Complete `haxelib.json` metadata and publish package
 - [ ] Benchmarks and performance documentation
 - [ ] CI/CD pipeline
 
