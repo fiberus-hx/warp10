@@ -9,32 +9,19 @@ import w10.types.Types;
 import w10.types.HttpMethod;
 import w10.types.HttpStatus;
 import w10.types.Hook;
-import w10.utils.Http;
+import w10.HttpNative.ConnOutBuffer;
 
-/**
- * Core HTTP server engine for Warp10.
- *
- * Architecture (same proven model as the Fiberus HTTP benchmark):
- * - Multiple parallel accept loops with SO_REUSEPORT
- * - Kernel distributes connections across accept threads
- * - One fiber per connection via Fiber.spawn() on the accepting carrier
- * - All I/O (accept, recv, send) suspends fibers via io_uring
- * - HTTP/1.1 keep-alive by default
- *
- * The Server does not own routes -- it delegates to a Router for
- * path matching and handler dispatch.
- */
 class Server {
-	// GC Rework 5 Phase 5b: env-gated per-request local collection.
-	// Matches BEAM fullsweep_after:0 + Bandit :erlang.garbage_collect().
-	// Cached once at class-load so getenv isn't called per request.
 	static final perRequestGc:Bool = Sys.getEnv("FIBERUS_PER_REQUEST_GC") == "1";
+	static final METHODS:Array<HttpMethod> = [Get, Post, Put, Delete, Patch, Head, Options];
+	static inline var PORT_WAIT_MS = 2000;
+	static inline var MAX_TRAILER_LINES = 64;
+	static inline var OUT_BUF_SIZE = 8192;
 
 	var router:Router;
 	var config:ServerConfig;
 	var logger:Null<w10.utils.Logger>;
 
-	// Resolved config values with defaults applied
 	var acceptThreads:Int;
 	var maxHeaderSize:Int;
 	var maxBodySize:Int;
@@ -49,7 +36,6 @@ class Server {
 		this.config = config != null ? config : {};
 		this.logger = logger;
 
-		// Apply defaults
 		acceptThreads = this.config.acceptThreads != null ? this.config.acceptThreads : 4;
 		maxHeaderSize = this.config.maxHeaderSize != null ? this.config.maxHeaderSize : 8192;
 		maxBodySize = this.config.maxBodySize != null ? this.config.maxBodySize : 256 * 1024 * 1024;
@@ -60,23 +46,7 @@ class Server {
 		backlog = this.config.backlog != null ? this.config.backlog : 4096;
 	}
 
-	/**
-	 * Start the server on the given host and port.
-	 *
-	 * Creates worker threads and spawns accept loops across them.
-	 * Calls the callback once every listening socket is bound.
-	 * Throws when the port is in use or a socket cannot be bound.
-	 * This method blocks the calling fiber (runs the main accept loop).
-	 */
 	public function start(host:String, port:Int, ?onReady:Void->Void):Void {
-		// Step 5 (Option B): the prior deep-promote-deep userspace bandaid was
-		// removed.  Cross-thread Server/Router visibility is now maintained by
-		// Step 4 codegen WBs + Step 4a runtime cross_remset (cy_wb_inline.h).
-		// When worker fibers receive handler closures, the closure-arg stores
-		// (closure.h capN family) feed cross_remset; cy flip drains it; Router
-		// + nested route maps stay BLACK-marked across cycles.
-
-		// Create worker threads (main thread = thread 0, workers = 1..N-1)
 		if (acceptThreads > 1) {
 			Fiber.createWorkers(acceptThreads - 1);
 		}
@@ -86,8 +56,6 @@ class Server {
 		if (actualAcceptThreads > threadCount)
 			actualAcceptThreads = threadCount;
 
-		// Bind one listening socket per accept thread BEFORE anything is reported ready: a port in
-		// use, or a socket that cannot be bound, throws here and the server does not start.
 		checkPortFree(host, port);
 		var listeners:Array<Int> = [];
 		try {
@@ -96,11 +64,18 @@ class Server {
 		} catch (e:Dynamic) {
 			for (fd in listeners)
 				FD.close(fd);
-			if (logger != null) logger.fatal(Std.string(e));
+			if (logger != null)
+				logger.fatal(Std.string(e));
 			throw e;
 		}
 
-		// Spawn accept loops on worker threads (1..N-1)
+		if (HttpNative.reaperClaim() != 0) {
+			Fiber.spawn((_) -> while (true) {
+				Timer.sleep(100);
+				HttpNative.reaperTick();
+			});
+		}
+
 		var threadId = 1;
 		while (threadId < actualAcceptThreads) {
 			var fd = listeners[threadId];
@@ -108,26 +83,13 @@ class Server {
 			threadId++;
 		}
 
-		// Every socket is bound: fire the ready callback, then enter the main accept loop
 		if (onReady != null) {
 			onReady();
 		}
 
-		// Main thread runs its own accept loop (thread 0)
 		acceptLoop(listeners[0]);
 	}
 
-	/**
-	 * Throw when another socket already holds the port. The listeners use SO_REUSEPORT (one socket
-	 * per accept thread), and with it a second PROCESS can bind the same port with no error: the
-	 * kernel then splits the connections between the two servers. A bind without that option fails
-	 * when any socket holds the port, so this probe sees it.
-	 *
-	 * The probe waits up to PORT_WAIT_MS for the port: a server that just ended still holds it for
-	 * some milliseconds. The kernel tears an io_uring instance down after the process is gone, and
-	 * the pending accept keeps each listening socket open until then (measured: gone within 50 ms).
-	 * Without the wait, a restart right after a stop fails now and then.
-	 */
 	function checkPortFree(host:String, port:Int):Void {
 		var res = 0;
 		var waited = 0;
@@ -135,7 +97,7 @@ class Server {
 			var fd = FD.socket(OpenFlags.AF_INET, OpenFlags.SOCK_STREAM, 0);
 			if (fd < 0)
 				throw 'Cannot listen on $host:$port: failed to create a socket (error $fd)';
-			FD.setsockopt(fd, OpenFlags.SOL_SOCKET, OpenFlags.SO_REUSEADDR, 1); // a port in TIME_WAIT after a restart is free
+			FD.setsockopt(fd, OpenFlags.SOL_SOCKET, OpenFlags.SO_REUSEADDR, 1);
 			res = FD.bind(fd, host, port);
 			FD.close(fd);
 			if (res >= 0 || waited >= PORT_WAIT_MS)
@@ -147,19 +109,11 @@ class Server {
 			throw 'Cannot listen on $host:$port: the port is in use (error $res)';
 	}
 
-	/** How long start() waits for a port that a server that just ended still holds. */
-	static inline var PORT_WAIT_MS = 2000;
-
-	/**
-	 * A listening socket with SO_REUSEPORT, so that the kernel load-balances incoming
-	 * connections across the accept threads. Throws on failure.
-	 */
 	function openListener(host:String, port:Int):Int {
 		var listenFd = FD.socket(OpenFlags.AF_INET, OpenFlags.SOCK_STREAM, 0);
 		if (listenFd < 0)
 			throw 'Cannot listen on $host:$port: failed to create a socket (error $listenFd)';
 
-		// Allow address reuse and port sharing across threads
 		FD.setsockopt(listenFd, OpenFlags.SOL_SOCKET, OpenFlags.SO_REUSEADDR, 1);
 		FD.setsockopt(listenFd, OpenFlags.SOL_SOCKET, OpenFlags.SO_REUSEPORT, 1);
 
@@ -177,11 +131,7 @@ class Server {
 		return listenFd;
 	}
 
-	/** Accept loop for a single thread, on its own listening socket. */
 	function acceptLoop(listenFd:Int):Void {
-		// Accept loop -- each iteration suspends the fiber until a
-		// connection arrives (via io_uring), then spawns a new fiber
-		// to handle it.
 		while (true) {
 			var acceptResult = FD.accept(listenFd);
 			if (acceptResult.fd < 0) {
@@ -192,138 +142,148 @@ class Server {
 			var clientFd = acceptResult.fd;
 			var clientIp = acceptResult.host;
 			var clientPort = acceptResult.port;
-			acceptResult = null;  // drop GCFrame slot before spawn — prevents per-accept retention leak (see project_acceptresult_leak memory; 45 GB in 30 min soak)
+			acceptResult = null;
 
-			// Spawn on this carrier: SO_REUSEPORT already spreads connections across the accept loops.
 			Fiber.spawn((_) -> handleConnection(clientFd, clientIp, clientPort));
 		}
 	}
 
-	/**
-	 * Handle a single client connection.
-	 *
-	 * Supports HTTP/1.1 keep-alive: loops reading requests until the
-	 * client closes the connection, requests Connection: close, or
-	 * the max requests per connection limit is reached.
-	 *
-	 * Request lifecycle (hooks are per-route, from the encapsulation scope):
-	 *   1. Parse request
-	 *   2. Create Context
-	 *   3. Route lookup
-	 *   4. If match:
-	 *      a. Populate params
-	 *      b. Run entry.onRequestHooks  (short-circuit if res.sent)
-	 *      c. Run entry.preHandlerHooks (short-circuit if res.sent)
-	 *      d. Call entry.handler
-	 *      e. Ensure response sent
-	 *      f. Run entry.onResponseHooks (always)
-	 *   5. If no match: 404 (no hooks -- no scope to pull them from)
-	 *   6. Internal request logging
-	 */
 	function handleConnection(clientFd:Int, clientIp:String, clientPort:Int):Void {
-		// Disable Nagle's algorithm for low-latency responses
 		FD.setsockopt(clientFd, OpenFlags.IPPROTO_TCP, OpenFlags.TCP_NODELAY, 1);
 
 		var requestCount = 0;
 		var conn = new ConnBuffer(maxHeaderSize);
+		var out = new ConnOutBuffer(clientFd, OUT_BUF_SIZE);
 
 		while (requestCount < maxRequestsPerConn) {
-			// Wait for data with timeout (fiber-suspending via io_uring POLL_ADD),
-			// unless a pipelined request is already buffered
-			if (conn.len == 0) {
-				var timeout = (requestCount == 0) ? 5000 : keepAliveTimeout;
-				var pollResult = FD.poll(clientFd, OpenFlags.POLLIN, timeout);
+			var headerEnd = conn.len - conn.pos >= 4 ? HttpNative.findCrlfCrlf(conn.buf.getData(), conn.pos, conn.len) : -1;
 
-				if (pollResult <= 0) {
-					// Timeout or error
+			if (headerEnd < 0) {
+				if (out.len > 0 && !out.flush()) {
 					FD.close(clientFd);
 					return;
 				}
-
-				// Check for hangup/error events
-				if ((pollResult & OpenFlags.POLLERR) != 0 || (pollResult & OpenFlags.POLLHUP) != 0) {
+				conn.compact();
+				headerEnd = readRequestHead(clientFd, conn, requestCount);
+				if (headerEnd < 0) {
+					if (conn.failStatus > 0) {
+						if (logger != null)
+							logger.debug("request parse failed", {ip: clientIp, statusCode: conn.failStatus});
+						sendError(clientFd, conn.failStatus, false, out);
+						out.flush();
+					}
 					FD.close(clientFd);
 					return;
 				}
 			}
 
-			// --- 1. Parse the HTTP request ---
-			var req = parseRequest(clientFd, clientIp, clientPort, conn);
-			if (req == null) {
-				if (logger != null) {
+			var parsed = HttpNative.parseHead(conn.buf.getData(), conn.pos, headerEnd, maxBodySize, conn.parseOut.getData());
+			if (parsed <= 0) {
+				conn.failStatus = parsed < 0 ? HttpStatus.PAYLOAD_TOO_LARGE : HttpStatus.BAD_REQUEST;
+				if (logger != null)
 					logger.debug("request parse failed", {ip: clientIp, statusCode: conn.failStatus});
-				}
-				sendError(clientFd, conn.failStatus, false);
+				sendError(clientFd, conn.failStatus, false, out);
+				out.flush();
 				FD.close(clientFd);
 				return;
 			}
 
-			// The last request this connection may serve says so (Connection: close), so clients
-			// reconnect instead of failing their next request on a socket we are about to close.
-			var keepAlive = req.isKeepAlive() && requestCount + 1 < maxRequestsPerConn;
+			var po = conn.parseOut;
+			var methodIdx = po.getInt32(0);
+			var method = METHODS[methodIdx];
+			var httpVer = po.getInt32(4);
+			var urlOff = po.getInt32(8);
+			var urlLen = po.getInt32(12);
+			var pathLen = po.getInt32(16);
+			var queryOff = po.getInt32(20);
+			var queryLen = po.getInt32(24);
+			var headersOff = po.getInt32(28);
+			var contentLength = po.getInt32(32);
+			var flags = po.getInt32(36);
+			var isChunked = (flags & 1) != 0;
+			var wantsClose = (flags & 2) != 0;
 
-			// --- 2. Create Context ---
-			var res = new Response(clientFd);
+			var req = new Request();
+			req.method = method;
+			req.httpVersion = httpVer == 11 ? "HTTP/1.1" : "HTTP/1.0";
+			req.ip = clientIp;
+			req.port = clientPort;
+			req._rawBuf = conn.buf;
+			req._hdrOff = headersOff;
+			req._hdrEnd = headerEnd;
+			req._contentLength = contentLength;
+			req._wantsClose = wantsClose;
+			req._spanBuf = conn.spanBuf;
+			if (queryLen > 0)
+				req._rawQuery = conn.buf.getString(queryOff, queryLen);
+
+			var entry:Null<RouteEntry> = null;
+			var staticHit = router.findStaticBytes(method, conn.buf, urlOff, pathLen);
+			if (staticHit != null) {
+				req.path = staticHit.path;
+				req.url = queryLen == 0 ? staticHit.path : conn.buf.getString(urlOff, urlLen);
+				entry = staticHit.entry;
+			} else {
+				var pathStr = conn.buf.getString(urlOff, pathLen);
+				req.path = pathStr;
+				req.url = queryLen == 0 ? pathStr : conn.buf.getString(urlOff, urlLen);
+				entry = router.findInto(method, pathStr, req);
+			}
+
+			var bodyStart = headerEnd + 4;
+			if (contentLength > 0 || isChunked) {
+				if (!readRequestBody(clientFd, conn, out, req, bodyStart, contentLength, isChunked)) {
+					FD.close(clientFd);
+					return;
+				}
+			} else {
+				conn.pos = bodyStart;
+			}
+
+			var keepAlive = req.isKeepAlive() && requestCount + 1 < maxRequestsPerConn;
+			var res = new Response(clientFd, out);
 			res.keepAlive = keepAlive;
 			var ctx = new Context(req, res, logger);
 
 			var startTime = logger != null ? w10.utils.Logger.nowMs() : 0.0;
 			var handlerError:Dynamic = null;
 
-			// --- 3. Route lookup ---
-			var match = router.find(req.method, req.path);
-
 			try {
-				if (match != null) {
-					var entry = match.entry;
-
-					// --- 4a. Populate route params ---
-					for (key in match.params.keys()) {
-						req.params.set(key, match.params.get(key));
+				if (entry != null) {
+					if (@:privateAccess ctx.log != null && req._params != null) {
+						@:privateAccess ctx.log = @:privateAccess ctx.log.childWithMap({}, req._params);
 					}
 
-					// Rebind the request logger with route params
-					if (@:privateAccess ctx.log != null) {
-						@:privateAccess ctx.log = @:privateAccess ctx.log.childWithMap({}, req.params);
-					}
+					if (entry.onRequestHooks.length > 0)
+						runHooks(entry.onRequestHooks, ctx);
 
-					// --- 4b. Run OnRequest hooks (from route's scope) ---
-					runHooks(entry.onRequestHooks, ctx);
-
-					// --- 4c. Run PreHandler hooks ---
-					if (!res.sent) {
+					if (!res.sent && entry.preHandlerHooks.length > 0)
 						runHooks(entry.preHandlerHooks, ctx);
-					}
 
-					// --- 4d. Call route handler ---
 					if (!res.sent) {
 						try {
 							entry.handler(ctx);
 						} catch (e:Dynamic) {
 							handlerError = e;
 							if (!res.sent) {
-								sendError(clientFd, HttpStatus.INTERNAL_SERVER_ERROR, keepAlive);
+								sendError(clientFd, HttpStatus.INTERNAL_SERVER_ERROR, keepAlive, out);
 							}
 						}
 					}
 
-					// --- 4e. Ensure response sent ---
 					if (!res.sent) {
 						res.sendEmpty();
 					}
 
-					// --- 4f. Run OnResponse hooks (always) ---
-					runHooks(entry.onResponseHooks, ctx);
+					if (entry.onResponseHooks.length > 0)
+						runHooks(entry.onResponseHooks, ctx);
 				} else {
-					// --- 5. No route matched -- 404 ---
-					sendError(clientFd, HttpStatus.NOT_FOUND, keepAlive);
+					sendError(clientFd, HttpStatus.NOT_FOUND, keepAlive, out);
 				}
 			} catch (_e) {
-				// --- 6. Error -- 500 ---
-				sendError(clientFd, HttpStatus.INTERNAL_SERVER_ERROR, keepAlive);
+				sendError(clientFd, HttpStatus.INTERNAL_SERVER_ERROR, keepAlive, out);
 			}
 
-			// --- 6. Internal request logging ---
 			if (@:privateAccess ctx.log != null) {
 				var dur = Math.round((w10.utils.Logger.nowMs() - startTime) * 1000) / 1000;
 				if (handlerError != null) {
@@ -333,232 +293,142 @@ class Server {
 				}
 			}
 
-			// Re-read keepAlive from response -- the handler may have
-			// changed it (e.g. SSE sets keepAlive=false to prevent the
-			// server from trying to parse another request on the same fd).
 			keepAlive = res.keepAlive;
-
 			requestCount++;
 
 			if (!keepAlive) {
+				out.flush();
 				FD.close(clientFd);
 				return;
 			}
 
-			// Phase 5b: force local collection at keepalive boundary so
-			// per-request objects die before the next poll, preventing
-			// cross-request accumulation in long-lived keepalive fibers.
 			if (perRequestGc) {
 				fiberus.GC.collect();
 			}
 		}
 
-		// Exceeded max requests per connection
+		out.flush();
 		FD.close(clientFd);
 	}
 
-	/**
-	 * Run a chain of hook functions.
-	 * Stops early if any hook sends a response (ctx.res.sent becomes true).
-	 */
-	function runHooks(hooks:Array<HookFn>, ctx:Context):Void {
-		var i = 0;
-		while (i < hooks.length) {
-			hooks[i](ctx);
-			if (ctx.res.sent) return;
-			i++;
+	function readRequestBody(clientFd:Int, conn:ConnBuffer, out:ConnOutBuffer, req:Request, bodyStart:Int, contentLength:Int, isChunked:Bool):Bool {
+		if (out.len > 0 && !out.flush())
+			return false;
+		if (contentLength > 0) {
+			var bodyBuf = Bytes.alloc(contentLength);
+			var bodyRead = conn.len - bodyStart;
+			if (bodyRead > contentLength)
+				bodyRead = contentLength;
+			if (bodyRead > 0)
+				bodyBuf.blit(0, conn.buf, bodyStart, bodyRead);
+			conn.pos = bodyStart + bodyRead;
+			while (bodyRead < contentLength) {
+				var n = recvWithTimeout(clientFd, bodyBuf, bodyRead, contentLength - bodyRead, readTimeout);
+				if (n == -999999 || n <= 0) {
+					sendError(clientFd, n == -999999 ? HttpStatus.REQUEST_TIMEOUT : HttpStatus.BAD_REQUEST, false, out);
+					out.flush();
+					return false;
+				}
+				bodyRead += n;
+			}
+			req.body = bodyBuf;
+			return true;
 		}
+		var hdrs = req.headers;
+		conn.failStatus = HttpStatus.BAD_REQUEST;
+		var body = readChunkedBody(clientFd, conn, bodyStart);
+		if (body == null) {
+			sendError(clientFd, conn.failStatus, false, out);
+			out.flush();
+			return false;
+		}
+		req.body = body;
+		hdrs.set("content-length", Std.string(body.length));
+		hdrs.remove("transfer-encoding");
+		return true;
 	}
 
-	/**
-	 * Parse an HTTP request from the socket.
-	 *
-	 * Reads headers (up to maxHeaderSize), parses the request line and
-	 * headers, then reads the body if Content-Length is present.
-	 * Bytes past the request stay in `conn` for the next (pipelined) request.
-	 * Returns null on parse error, timeout or connection close; `conn.failStatus` is the status to answer.
-	 */
-	function parseRequest(clientFd:Int, clientIp:String, clientPort:Int, conn:ConnBuffer):Null<Request> {
-		conn.failStatus = HttpStatus.BAD_REQUEST;
-		// Read headers until \r\n\r\n terminator; a pipelined request may already be buffered
+	function readRequestHead(clientFd:Int, conn:ConnBuffer, requestCount:Int):Int {
+		conn.failStatus = 0;
 		var headerBuf = conn.buf;
 		var totalRead = conn.len;
-		var headerEnd = Http.findCrlfCrlf(headerBuf, 0, totalRead); // index where \r\n\r\n starts
-
-		// The whole header must arrive within readTimeout. With an empty buffer the caller has just
-		// waited for the socket to be readable, so the first read needs no wait of its own — and a
-		// header that arrives in one read (the common case) never reads the clock.
-		var readable = totalRead == 0;
 		var deadline = 0.0;
 
-		while (headerEnd < 0 && totalRead < maxHeaderSize) {
+		while (totalRead < maxHeaderSize) {
 			var space = maxHeaderSize - totalRead;
-			if (space <= 0)
-				break;
-
-			if (!readable) {
-				var now = w10.utils.Logger.nowMs();
+			var timeoutMs:Int;
+			if (totalRead == 0) {
+				timeoutMs = requestCount == 0 ? 5000 : keepAliveTimeout;
+			} else {
+				var now = HttpNative.coarseNowMs();
 				if (deadline == 0.0)
 					deadline = now + readTimeout;
-				if (!waitReadable(clientFd, Std.int(deadline - now))) {
+				timeoutMs = Std.int(deadline - now);
+				if (timeoutMs <= 0) {
 					conn.failStatus = HttpStatus.REQUEST_TIMEOUT;
-					return null;
+					return -1;
 				}
 			}
-			readable = false;
 
-			var n = FD.recv(clientFd, headerBuf, totalRead, space, 0);
-			if (n <= 0)
-				return null; // EOF or error
+			var n = recvWithTimeout(clientFd, headerBuf, totalRead, space, timeoutMs);
+			if (n == -999999) {
+				if (totalRead > 0)
+					conn.failStatus = HttpStatus.REQUEST_TIMEOUT;
+				return -1;
+			}
+			if (n <= 0) {
+				if (totalRead > 0)
+					conn.failStatus = HttpStatus.BAD_REQUEST;
+				return -1;
+			}
 
 			totalRead += n;
+			conn.len = totalRead;
 
-			// Scan for \r\n\r\n in the newly received region
 			var checkStart = totalRead - n - 3;
 			if (checkStart < 0)
 				checkStart = 0;
 
-			headerEnd = Http.findCrlfCrlf(headerBuf, checkStart, totalRead);
-
+			var headerEnd = HttpNative.findCrlfCrlf(headerBuf.getData(), checkStart, totalRead);
 			if (headerEnd >= 0)
-				break;
-		}
-		conn.len = totalRead;
+				return headerEnd;
 
-		if (headerEnd < 0)
-			return null; // Headers too large or malformed
-
-		// Parse the header string
-		var headerStr = headerBuf.getString(0, headerEnd);
-		var lines = headerStr.split("\r\n");
-
-		if (lines.length == 0)
-			return null;
-
-		// Parse request line: "GET /path HTTP/1.1"
-		var requestLine = lines[0];
-		var sp1 = requestLine.indexOf(" ");
-		if (sp1 == -1)
-			return null;
-		var sp2 = requestLine.indexOf(" ", sp1 + 1);
-		if (sp2 == -1)
-			return null;
-
-		var methodStr = requestLine.substring(0, sp1);
-		var fullUrl = requestLine.substring(sp1 + 1, sp2);
-		var httpVersion = requestLine.substring(sp2 + 1);
-
-		var method = HttpMethodTools.fromString(methodStr);
-		if (method == null)
-			return null;
-		// This server speaks HTTP/1.x only, and it must read each request in one way only.
-		if ((httpVersion != "HTTP/1.1" && httpVersion != "HTTP/1.0") || !headersWellFormed(headerBuf, headerEnd))
-			return null;
-
-		// Split URL into path and query string
-		var path = fullUrl;
-		var queryStr = "";
-		var qIdx = fullUrl.indexOf("?");
-		if (qIdx != -1) {
-			path = fullUrl.substring(0, qIdx);
-			queryStr = fullUrl.substring(qIdx + 1);
+			if (deadline == 0.0)
+				deadline = HttpNative.coarseNowMs() + readTimeout;
 		}
 
-		// Build request object
-		var req = new Request();
-		req.method = method;
-		req.path = path;
-		req.url = fullUrl;
-		req.httpVersion = httpVersion;
-		req.ip = clientIp;
-		req.port = clientPort;
-
-		// Parse headers (skip line 0 which is the request line)
-		Http.parseHeaderLines(lines, 1, req.headers);
-
-		// Parse query string (URL-decoded)
-		if (queryStr.length > 0) {
-			Http.parseKeyValuePairs(queryStr, req.query);
-		}
-
-		// Read body if Content-Length is present. The value must be digits only: a value that parses
-		// to "no body" (negative, or past the Int range) would leave the body bytes in the buffer,
-		// where they are read as the next request.
-		var contentLength = 0;
-		var clHeader = req.headers.get("content-length");
-		// Only the "chunked" coding is implemented: with any other the end of the body is not known.
-		// With a Content-Length too, a proxy in front can use the other of the two (RFC 9112 6.3).
-		var te = req.headers.get("transfer-encoding");
-		if (te != null && (clHeader != null || StringTools.trim(te).toLowerCase() != "chunked"))
-			return null;
-		if (clHeader != null) {
-			var declared = plainNumber(clHeader);
-			if (declared < 0)
-				return null;
-			// Checked before the body is allocated: the header alone must not reserve memory.
-			if (declared > maxBodySize) {
-				conn.failStatus = HttpStatus.PAYLOAD_TOO_LARGE;
-				return null;
-			}
-			contentLength = Std.int(declared);
-		}
-		var bodyStart = headerEnd + 4; // skip \r\n\r\n
-		if (contentLength > 0) {
-			var bodyBuf = Bytes.alloc(contentLength);
-
-			// Copy any body bytes that were already read with the headers
-			var bodyRead = totalRead - bodyStart;
-			if (bodyRead > contentLength)
-				bodyRead = contentLength;
-			if (bodyRead > 0)
-				bodyBuf.blit(0, headerBuf, bodyStart, bodyRead);
-			conn.consume(bodyStart + bodyRead);
-
-			// Read the remaining body bytes; each read must make progress within readTimeout
-			while (bodyRead < contentLength) {
-				if (!waitReadable(clientFd, readTimeout)) {
-					conn.failStatus = HttpStatus.REQUEST_TIMEOUT;
-					return null;
-				}
-				var n = FD.recv(clientFd, bodyBuf, bodyRead, contentLength - bodyRead, 0);
-				if (n <= 0)
-					return null;
-				bodyRead += n;
-			}
-
-			req.body = bodyBuf;
-		} else {
-			// Transfer-Encoding: chunked (a git push over 1 MiB, streaming clients): decode into one body
-			if (te != null) {
-				var body = readChunkedBody(clientFd, conn, bodyStart);
-				if (body == null)
-					return null;
-				req.body = body;
-				req.headers.set("content-length", Std.string(body.length)); // handlers read one length, whatever the framing was
-				req.headers.remove("transfer-encoding");
-			} else {
-				conn.consume(bodyStart);
-			}
-		}
-
-		return req;
+		conn.failStatus = HttpStatus.BAD_REQUEST;
+		return -1;
 	}
 
-	/**
-	 * Check the header lines of a request (RFC 9112 section 5): false for each form that a proxy in
-	 * front and this server could read in two ways (the rules: lib/w10_http.h). `end` is where the
-	 * final CR LF CR LF starts.
-	 *
-	 * In C because it reads each header byte of each request. A Haxe loop over the bytes cost about
-	 * 3 % of CPU, and at 16,384 connections 13 % of the plaintext throughput: a fiber that stops at
-	 * a GC safepoint in the middle of its request waits behind the other fibers of its carrier, and
-	 * the request's objects are promoted (measured 2026-11-12, FrameworkBenchmarks fiberus-warp10).
-	 */
-	static inline function headersWellFormed(b:Bytes, end:Int):Bool {
-		return HttpNative.headersWellFormed(b.getData(), end) != 0;
+	static function recvWithTimeout(fd:Int, buf:Bytes, offset:Int, length:Int, timeoutMs:Int):Int {
+		if (timeoutMs <= 0)
+			return -999999;
+		if (HttpNative.connArm(fd, timeoutMs) != 0) {
+			var n = FD.recv(fd, buf, offset, length, 0);
+			var timedOut = HttpNative.connDisarm(fd);
+			if (timedOut != 0)
+				return -999999;
+			return n;
+		}
+		var r = FD.poll(fd, OpenFlags.POLLIN, timeoutMs);
+		if (r == 0)
+			return -999999;
+		if (r < 0 || (r & OpenFlags.POLLERR) != 0 || (r & OpenFlags.POLLHUP) != 0)
+			return -1;
+		return FD.recv(fd, buf, offset, length, 0);
 	}
 
-	/** The size of a chunk from its size line: 1 to 8 hex digits (a chunk extension after ";" is ignored), or -1. */
+	function runHooks(hooks:Array<HookFn>, ctx:Context):Void {
+		var i = 0;
+		while (i < hooks.length) {
+			hooks[i](ctx);
+			if (ctx.res.sent)
+				return;
+			i++;
+		}
+	}
+
 	static function chunkSize(line:String):Int {
 		var semi = line.indexOf(";");
 		var hex = StringTools.trim(semi >= 0 ? line.substr(0, semi) : line);
@@ -568,106 +438,83 @@ class Server {
 		for (i in 0...hex.length) {
 			var c = hex.charCodeAt(i);
 			var d = (c >= 48 && c <= 57) ? c - 48 : (c >= 97 && c <= 102) ? c - 87 : (c >= 65 && c <= 70) ? c - 55 : -1;
-			if (d < 0 || v > 0x07FFFFFF) // not a hex digit, or one more digit goes past the Int range
+			if (d < 0 || v > 0x07FFFFFF)
 				return -1;
 			v = v * 16 + d;
 		}
 		return v;
 	}
 
-	/** The value of a header that must be digits only (surrounding spaces allowed), or -1. */
-	static function plainNumber(value:String):Float {
-		var v = StringTools.trim(value);
-		if (v.length == 0)
-			return -1;
-		for (i in 0...v.length) {
-			var c = v.charCodeAt(i);
-			if (c < "0".code || c > "9".code)
-				return -1;
-		}
-		return Std.parseFloat(v);
-	}
-
-	/** Wait until `fd` has bytes to read. False on timeout or socket error. */
-	static function waitReadable(fd:Int, timeoutMs:Int):Bool {
-		if (timeoutMs <= 0)
-			return false;
-		var r = FD.poll(fd, OpenFlags.POLLIN, timeoutMs);
-		return r > 0 && (r & OpenFlags.POLLIN) != 0;
-	}
-
-	/** The most trailer lines after a chunked body (each is skipped, and each is limited in length). */
-	static inline var MAX_TRAILER_LINES = 64;
-
-	/**
-	 * Decode a `Transfer-Encoding: chunked` request body (RFC 9112 §7.1): a hex size line per chunk, the
-	 * chunk, CRLF, until a zero-size chunk; trailer lines up to an empty line are skipped. `conn` holds the
-	 * bytes already received with the headers from `bodyStart`; bytes read past the body go back into it.
-	 * Returns null on EOF, a malformed stream, or a body over maxBodySize (the caller closes the connection).
-	 */
 	function readChunkedBody(clientFd:Int, conn:ConnBuffer, bodyStart:Int):Null<Bytes> {
-		var r = new ChunkedReader(clientFd, conn.len > bodyStart ? conn.buf.sub(bodyStart, conn.len - bodyStart) : Bytes.alloc(0), recvBufSize, readTimeout);
+		var tailLen = conn.len - bodyStart;
+		var r = new ChunkedReader(clientFd, tailLen > 0 ? conn.buf.sub(bodyStart, tailLen) : Bytes.alloc(0), recvBufSize, readTimeout);
+		conn.pos = 0;
 		conn.len = 0;
 		var out = new haxe.io.BytesBuffer();
 		while (true) {
 			var line:Null<String> = r.readLine();
-			if (line == null)
+			if (line == null) {
+				if (r.timedOut)
+					conn.failStatus = HttpStatus.REQUEST_TIMEOUT;
 				return null;
+			}
 			var size = chunkSize(line);
 			if (size < 0)
 				return null;
 			if (size == 0)
 				break;
-			// Not `out.length + size > maxBodySize`: that sum can go past the Int range and be negative.
 			if (size > maxBodySize - out.length) {
 				conn.failStatus = HttpStatus.PAYLOAD_TOO_LARGE;
 				return null;
 			}
-			if (!r.readChunk(size, out))
+			if (!r.readChunk(size, out)) {
+				if (r.timedOut)
+					conn.failStatus = HttpStatus.REQUEST_TIMEOUT;
 				return null;
+			}
 		}
 		var trailers = 0;
 		while (true) {
 			var trailer:Null<String> = r.readLine();
-			if (trailer == null || ++trailers > MAX_TRAILER_LINES)
+			if (trailer == null || ++trailers > MAX_TRAILER_LINES) {
+				if (r.timedOut)
+					conn.failStatus = HttpStatus.REQUEST_TIMEOUT;
 				return null;
+			}
 			if (trailer == "")
 				break;
 		}
-		// Bytes past the body are the next pipelined request
 		var rest = r.rest();
 		if (rest.length > conn.buf.length)
 			return null;
-		conn.buf.blit(0, rest, 0, rest.length);
+		if (rest.length > 0)
+			conn.buf.blit(0, rest, 0, rest.length);
+		conn.pos = 0;
 		conn.len = rest.length;
 		return out.getBytes();
 	}
 
-	/**
-	 * Send a simple error response (for 400, 404, 500 etc.)
-	 */
-	function sendError(clientFd:Int, statusCode:Int, keepAlive:Bool):Void {
+	function sendError(clientFd:Int, statusCode:Int, keepAlive:Bool, ?out:ConnOutBuffer):Void {
 		var reason = HttpStatus.reason(statusCode);
 		var body = '{"statusCode":$statusCode,"error":"$reason"}';
 
-		var res = new Response(clientFd);
+		var res = new Response(clientFd, out);
 		res.keepAlive = keepAlive;
-		res.status(statusCode).header("Content-Type", "application/json; charset=UTF-8");
-		res.send(Bytes.ofString(body));
+		res.status(statusCode).type("application/json; charset=UTF-8");
+		res.sendString(body);
 	}
 }
 
-/**
- * The byte source of a chunked request body: the unconsumed tail received with the headers, refilled
- * from the socket. Size lines and CRLFs come from the tail; a chunk's payload streams straight into the body.
- * A class, not closures: captured mutable locals are not for the fiberus target.
- */
 private class ChunkedReader {
 	var fd:Int;
 	var data:Bytes;
 	var pos:Int = 0;
 	var recvSize:Int;
 	var readTimeout:Int;
+
+	public var timedOut:Bool = false;
+
+	static inline var MAX_LINE = 4096;
 
 	public function new(fd:Int, tail:Bytes, recvSize:Int, readTimeout:Int) {
 		this.fd = fd;
@@ -677,10 +524,12 @@ private class ChunkedReader {
 	}
 
 	function more():Bool {
-		if (!@:privateAccess Server.waitReadable(fd, readTimeout))
-			return false;
 		var chunk:Bytes = Bytes.alloc(recvSize);
-		var n:Int = FD.recv(fd, chunk, 0, chunk.length, 0);
+		var n:Int = @:privateAccess Server.recvWithTimeout(fd, chunk, 0, chunk.length, readTimeout);
+		if (n == -999999) {
+			timedOut = true;
+			return false;
+		}
 		if (n <= 0)
 			return false;
 		var b = new haxe.io.BytesBuffer();
@@ -691,14 +540,9 @@ private class ChunkedReader {
 		return true;
 	}
 
-	/** The received bytes not consumed yet. */
 	public function rest():Bytes
 		return data.sub(pos, data.length - pos);
 
-	/** The longest size line or trailer line. Without a limit, a line that never ends fills the memory. */
-	static inline var MAX_LINE = 4096;
-
-	/** One CRLF-terminated line, without the CRLF; null on EOF or when the line is longer than MAX_LINE. */
 	public function readLine():Null<String> {
 		while (true) {
 			var i:Int = pos;
@@ -716,7 +560,6 @@ private class ChunkedReader {
 		}
 	}
 
-	/** `size` payload bytes into `out`, then the chunk's CRLF; false on EOF or a missing CRLF. */
 	public function readChunk(size:Int, out:haxe.io.BytesBuffer):Bool {
 		var remaining:Int = size;
 		var have:Int = data.length - pos;
@@ -727,10 +570,12 @@ private class ChunkedReader {
 			remaining -= take;
 		}
 		while (remaining > 0) {
-			if (!@:privateAccess Server.waitReadable(fd, readTimeout))
-				return false;
 			var buf:Bytes = Bytes.alloc(remaining < 65536 ? remaining : 65536);
-			var n:Int = FD.recv(fd, buf, 0, buf.length, 0);
+			var n:Int = @:privateAccess Server.recvWithTimeout(fd, buf, 0, buf.length, readTimeout);
+			if (n == -999999) {
+				timedOut = true;
+				return false;
+			}
 			if (n <= 0)
 				return false;
 			out.addBytes(buf, 0, n);
@@ -746,31 +591,27 @@ private class ChunkedReader {
 	}
 }
 
-/**
- * Bytes received on a connection and not consumed yet: `buf[0..len)`. Pipelined
- * requests arrive together, so what one request leaves here is the next one's start.
- */
 private class ConnBuffer {
 	public var buf:Bytes;
+	public var pos:Int = 0;
 	public var len:Int = 0;
-
-	/** The status to answer when parseRequest returns null. */
-	public var failStatus:Int = HttpStatus.BAD_REQUEST;
+	public var failStatus:Int = 0;
+	public var parseOut:Bytes;
+	public var spanBuf:Bytes;
 
 	public function new(size:Int) {
 		buf = Bytes.alloc(size);
+		parseOut = Bytes.alloc(40);
+		spanBuf = Bytes.alloc(8);
 	}
 
-	/** Drop the first `n` bytes and keep the rest. */
-	public function consume(n:Int):Void {
-		buf.blit(0, buf, n, len - n);
-		len -= n;
+	public inline function compact():Void {
+		if (pos > 0) {
+			var rem = len - pos;
+			if (rem > 0)
+				buf.blit(0, buf, pos, rem);
+			len = rem;
+			pos = 0;
+		}
 	}
-}
-
-@:include("w10_http.h")
-@:sourceFile("../../lib/w10_http.c")
-private extern class HttpNative {
-	@:native("w10_headers_well_formed")
-	static function headersWellFormed(b:haxe.io.BytesData, end:Int):Int;
 }

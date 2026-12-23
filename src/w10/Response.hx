@@ -2,101 +2,87 @@ package w10;
 
 import haxe.io.Bytes;
 import w10.types.HttpStatus;
+import w10.HttpNative.ConnOutBuffer;
 import fiberus.io.FD;
 
-/**
- * HTTP response builder and sender.
- *
- * Accumulates status, headers, and body, then flushes everything
- * to the client socket in a single write. Uses FD.send() which
- * suspends the fiber (not the thread) on io_uring.
- *
- * Headers are stored as a flat array of key-value pairs [k1, v1, k2, v2, ...]
- * to avoid Map overhead and dynamic iteration patterns.
- */
 class Response {
-	/** HTTP status code (default 200) */
 	public var statusCode:Int;
-
-	/** Whether the response has already been sent */
 	public var sent(default, null):Bool;
-
-	/** The client socket file descriptor (public for streaming responses like SSE) */
 	public var fd:Int;
-
-	/** Whether keep-alive is enabled for this response */
 	public var keepAlive:Bool;
-
-	/**
-	 * Optional body transform applied by send() before writing to the socket.
-	 *
-	 * Set by plugins like Compress to intercept and transform the response
-	 * body (e.g. compression) before Content-Length is calculated and the
-	 * response is flushed. The transform receives the original body bytes
-	 * and must return the (possibly modified) bytes.
-	 *
-	 * Only one transform is supported. If multiple plugins need to transform
-	 * the body, they should chain by wrapping the previous transform.
-	 */
 	public var bodyTransform:Null<Bytes->Bytes>;
 
-	/** Headers stored as flat array: [key1, val1, key2, val2, ...] */
-	var headerKeys:Array<String>;
-
-	var headerValues:Array<String>;
+	var out:Null<ConnOutBuffer>;
+	var contentType:Null<String>;
+	var headerKeys:Null<Array<String>>;
+	var headerValues:Null<Array<String>>;
 	var headerCount:Int;
+	var customFlags:Int;
 
-	public function new(fd:Int) {
+	public static inline var SPLIT_WRITE_THRESHOLD:Int = 256 * 1024;
+
+	public function new(fd:Int, ?out:ConnOutBuffer) {
 		this.fd = fd;
+		this.out = out;
 		this.statusCode = HttpStatus.OK;
 		this.sent = false;
 		this.keepAlive = true;
-		this.headerKeys = new Array<String>();
-		this.headerValues = new Array<String>();
+		this.bodyTransform = null;
+		this.contentType = null;
+		this.headerKeys = null;
+		this.headerValues = null;
 		this.headerCount = 0;
-
-		// Default headers
-		setHeader("Server", "Warp10");
+		this.customFlags = 0;
 	}
 
-	/** Set the HTTP status code. Returns this for fluent chaining. */
 	public function status(code:Int):Response {
 		statusCode = code;
 		return this;
 	}
 
-	/** Set a response header. Overwrites if already present. Returns this for fluent chaining. */
 	public function header(key:String, value:String):Response {
 		setHeader(key, value);
 		return this;
 	}
 
-	/** Set the Content-Type header. Returns this for fluent chaining. */
 	public function type(contentType:String):Response {
-		setHeader("Content-Type", contentType);
+		this.contentType = contentType;
 		return this;
 	}
 
-	/**
-	 * Append a header without overwriting existing ones.
-	 *
-	 * Unlike header()/setHeader(), this always adds a new entry even
-	 * if a header with the same key already exists. Required for headers
-	 * like Set-Cookie where multiple values must be sent as separate
-	 * headers (not comma-joined per HTTP spec).
-	 *
-	 * Returns this for fluent chaining.
-	 */
 	public function addHeader(key:String, value:String):Response {
+		ensureHeaderArrays();
 		headerKeys.push(key);
 		headerValues.push(value);
 		headerCount++;
+		markCustomFlag(key);
 		return this;
 	}
 
-	/** Internal: set or overwrite a header */
+	inline function ensureHeaderArrays():Void {
+		if (headerKeys == null) {
+			headerKeys = new Array<String>();
+			headerValues = new Array<String>();
+		}
+	}
+
+	inline function markCustomFlag(key:String):Void {
+		if (key == "Server")
+			customFlags |= 1;
+		else if (key == "Date")
+			customFlags |= 2;
+		else if (key == "Content-Length")
+			customFlags |= 4;
+		else if (key == "Connection")
+			customFlags |= 8;
+	}
+
 	function setHeader(key:String, value:String):Void {
-		// Check if header already exists
+		if (key == "Content-Type") {
+			contentType = value;
+			return;
+		}
+		ensureHeaderArrays();
 		var i = 0;
 		while (i < headerCount) {
 			if (headerKeys[i] == key) {
@@ -105,151 +91,194 @@ class Response {
 			}
 			i++;
 		}
-		// Add new header
 		headerKeys.push(key);
 		headerValues.push(value);
 		headerCount++;
+		markCustomFlag(key);
 	}
 
-	/** Check if a header exists */
 	public function hasHeader(key:String):Bool {
-		var i = 0;
-		while (i < headerCount) {
-			if (headerKeys[i] == key)
-				return true;
-			i++;
+		if (key == "Content-Type")
+			return contentType != null;
+		if (key == "Server")
+			return true;
+		if (headerKeys != null) {
+			var i = 0;
+			while (i < headerCount) {
+				if (headerKeys[i] == key)
+					return true;
+				i++;
+			}
 		}
 		return false;
 	}
 
-	/** Get the value of a response header, or null if not set */
 	public function getHeader(key:String):Null<String> {
-		var i = 0;
-		while (i < headerCount) {
-			if (headerKeys[i] == key)
-				return headerValues[i];
-			i++;
+		if (key == "Content-Type")
+			return contentType;
+		if (headerKeys != null) {
+			var i = 0;
+			while (i < headerCount) {
+				if (headerKeys[i] == key)
+					return headerValues[i];
+				i++;
+			}
 		}
+		if (key == "Server")
+			return "Warp10";
 		return null;
 	}
 
-	/** Get the Content-Type header value, or null if not set */
 	public function getContentType():Null<String> {
-		return getHeader("Content-Type");
+		return contentType;
 	}
 
-	/**
-	 * Threshold above which send() splits the body into bounded writes.
-	 * Each piece becomes a separate FD.send (yielding via io_uring), so
-	 * other fibers can interleave and the kernel write buffer never has
-	 * to hold the entire response at once.
-	 *
-	 * 256 KB is well below typical kernel socket buffer (usually ~4 MB)
-	 * yet large enough that small responses still get a single write.
-	 */
-	public static inline var SPLIT_WRITE_THRESHOLD:Int = 256 * 1024;
+	public function sendString(body:String):Void {
+		if (sent)
+			return;
+		if (bodyTransform != null) {
+			send(Bytes.ofString(body));
+			return;
+		}
+		sent = true;
+		var bodyLen = HttpNative.strByteLen(body);
+		if (out != null && headerCount == 0 && bodyLen <= out.buf.length - 512) {
+			if (!out.ensure(bodyLen + 256))
+				return;
+			var reason:Null<String> = statusCode == 200 ? null : HttpStatus.reason(statusCode);
+			var pos = HttpNative.writeResponseHead(out.buf.getData(), out.len, statusCode, reason, contentType, bodyLen, keepAlive ? 1 : 0, 0);
+			if (pos >= 0) {
+				var endPos = HttpNative.writeStr(out.buf.getData(), pos, body);
+				if (endPos >= 0) {
+					out.len = endPos;
+					return;
+				}
+			}
+		}
+		sent = false;
+		send(Bytes.ofString(body));
+	}
 
-	/**
-	 * Send the response with the given body bytes.
-	 *
-	 * For small bodies (<= SPLIT_WRITE_THRESHOLD) the headers + body are
-	 * concatenated and sent in one syscall.  For larger bodies the headers
-	 * go out first, then the body is written in SPLIT_WRITE_THRESHOLD-sized
-	 * pieces — bounds peak kernel-buffer pressure and lets other fibers
-	 * make progress between pieces.
-	 */
 	public function send(body:Bytes):Void {
 		if (sent)
 			return;
 		sent = true;
 
-		// Apply body transform (e.g. compression) before Content-Length
 		if (bodyTransform != null) {
 			body = bodyTransform(body);
 		}
 
-		// Set Content-Length if not already set
-		if (!hasHeader("Content-Length")) {
-			setHeader("Content-Length", Std.string(body.length));
+		var bodyLen = body.length;
+		if (out != null && bodyLen <= SPLIT_WRITE_THRESHOLD) {
+			var est = estimateHeaderBytes() + bodyLen;
+			if (est <= out.buf.length) {
+				if (!out.ensure(est))
+					return;
+				var pos = writeHeadInto(out.buf, out.len, bodyLen, false);
+				if (pos >= 0 && pos + bodyLen <= out.buf.length) {
+					if (bodyLen > 0)
+						out.buf.blit(pos, body, 0, bodyLen);
+					out.len = pos + bodyLen;
+					return;
+				}
+			}
 		}
 
-		ensureConnectionHeader();
+		if (out != null && out.len > 0) {
+			if (!out.flush())
+				return;
+		}
 
-		var headerBytes = Bytes.ofString(buildStatusAndHeaders());
+		var headBuf = Bytes.alloc(estimateHeaderBytes());
+		var headLen = writeHeadInto(headBuf, 0, bodyLen, false);
+		if (headLen < 0) {
+			var fallback = Bytes.ofString(buildStatusAndHeaders(bodyLen, false));
+			headBuf = fallback;
+			headLen = fallback.length;
+		}
 
-		if (body.length <= SPLIT_WRITE_THRESHOLD) {
-			// Small body: combine headers and body into a single buffer for
-			// one write.  Avoids an extra syscall on the common path.
-			var out = Bytes.alloc(headerBytes.length + body.length);
-			out.blit(0, headerBytes, 0, headerBytes.length);
-			out.blit(headerBytes.length, body, 0, body.length);
-			writeRaw(out);
+		if (bodyLen <= SPLIT_WRITE_THRESHOLD) {
+			var combined = Bytes.alloc(headLen + bodyLen);
+			combined.blit(0, headBuf, 0, headLen);
+			if (bodyLen > 0)
+				combined.blit(headLen, body, 0, bodyLen);
+			writeRawDirect(combined, 0, combined.length);
 		} else {
-			// Large body: headers first, then body in bounded slices.
-			if (!writeRaw(headerBytes)) return;
+			if (!writeRawDirect(headBuf, 0, headLen))
+				return;
 			var pos = 0;
-			while (pos < body.length) {
-				var chunkLen = body.length - pos;
-				if (chunkLen > SPLIT_WRITE_THRESHOLD) chunkLen = SPLIT_WRITE_THRESHOLD;
-				if (!writeRawSlice(body, pos, chunkLen)) return;
+			while (pos < bodyLen) {
+				var chunkLen = bodyLen - pos;
+				if (chunkLen > SPLIT_WRITE_THRESHOLD)
+					chunkLen = SPLIT_WRITE_THRESHOLD;
+				if (!writeRawDirect(body, pos, chunkLen))
+					return;
 				pos += chunkLen;
 			}
 		}
 	}
 
-	/**
-	 * Send a response with no body (e.g. 204 No Content, 304 Not Modified).
-	 */
 	public function sendEmpty():Void {
 		if (sent)
 			return;
 		sent = true;
 
-		setHeader("Content-Length", "0");
-		ensureConnectionHeader();
+		if (out != null) {
+			var est = estimateHeaderBytes();
+			if (est <= out.buf.length) {
+				if (!out.ensure(est))
+					return;
+				var pos = writeHeadInto(out.buf, out.len, 0, false);
+				if (pos >= 0) {
+					out.len = pos;
+					return;
+				}
+			}
+			if (out.len > 0 && !out.flush())
+				return;
+		}
 
-		writeRaw(Bytes.ofString(buildStatusAndHeaders()));
+		var headBuf = Bytes.alloc(estimateHeaderBytes());
+		var headLen = writeHeadInto(headBuf, 0, 0, false);
+		if (headLen >= 0)
+			writeRawDirect(headBuf, 0, headLen);
+		else {
+			var b = Bytes.ofString(buildStatusAndHeaders(0, false));
+			writeRawDirect(b, 0, b.length);
+		}
 	}
 
-	/**
-	 * Send only the status line and headers (no body, no Content-Length).
-	 *
-	 * For streaming responses (SSE, chunked transfers) where the body
-	 * will be written incrementally via writeRaw(). Sets sent=true so
-	 * the server won't call sendEmpty(). Does NOT set Content-Length,
-	 * allowing the connection to remain open for streaming.
-	 */
 	public function sendHeaders():Void {
 		if (sent)
 			return;
 		sent = true;
 
-		ensureConnectionHeader();
+		if (out != null && out.len > 0 && !out.flush())
+			return;
 
-		writeRaw(Bytes.ofString(buildStatusAndHeaders()));
+		var headBuf = Bytes.alloc(estimateHeaderBytes());
+		var headLen = writeHeadInto(headBuf, 0, -1, true);
+		if (headLen >= 0)
+			writeRawDirect(headBuf, 0, headLen);
+		else {
+			var b = Bytes.ofString(buildStatusAndHeaders(-1, true));
+			writeRawDirect(b, 0, b.length);
+		}
 	}
 
-	/**
-	 * Write raw bytes directly to the client socket.
-	 *
-	 * For use after sendHeaders() to stream data incrementally.
-	 * Returns true on success, false if the write failed (client
-	 * disconnected or socket error). Each call is a single io_uring
-	 * SQE -- safe for concurrent use from separate fibers as long
-	 * as each write is a complete logical frame.
-	 */
 	public function writeRaw(data:Bytes):Bool {
 		return writeRawSlice(data, 0, data.length);
 	}
 
-	/**
-	 * Write a slice of bytes directly to the client socket.
-	 *
-	 * Like writeRaw() but takes an offset+length so callers can stream
-	 * a sub-range without copying.  Loops on partial writes; returns
-	 * false on error or peer disconnect.
-	 */
 	public function writeRawSlice(data:Bytes, offset:Int, length:Int):Bool {
+		if (out != null && out.len > 0) {
+			if (!out.flush())
+				return false;
+		}
+		return writeRawDirect(data, offset, length);
+	}
+
+	function writeRawDirect(data:Bytes, offset:Int, length:Int):Bool {
 		var pos = offset;
 		var end = offset + length;
 		while (pos < end) {
@@ -264,101 +293,135 @@ class Response {
 		return true;
 	}
 
-	/**
-	 * Begin a Transfer-Encoding: chunked response.
-	 *
-	 * Sends the status line and headers with `Transfer-Encoding: chunked`
-	 * (and no Content-Length).  After this, call writeChunk() for each
-	 * piece of the body and endChunked() to finish.
-	 *
-	 * Use when the body is built incrementally (e.g. from a database
-	 * cursor) so the server doesn't have to materialize the full
-	 * response in memory before any byte is sent.
-	 */
 	public function startChunked(?contentType:String):Bool {
-		if (sent) return false;
+		if (sent)
+			return false;
 		sent = true;
-		if (contentType != null) setHeader("Content-Type", contentType);
+		if (contentType != null)
+			this.contentType = contentType;
 		setHeader("Transfer-Encoding", "chunked");
-		// Strip Content-Length if any plugin set it — invalid with chunked.
-		var i = 0;
-		while (i < headerCount) {
-			if (headerKeys[i] == "Content-Length") {
-				headerKeys.splice(i, 1);
-				headerValues.splice(i, 1);
-				headerCount--;
-				continue;
+		if (headerKeys != null) {
+			var i = 0;
+			while (i < headerCount) {
+				if (headerKeys[i] == "Content-Length") {
+					headerKeys.splice(i, 1);
+					headerValues.splice(i, 1);
+					headerCount--;
+					continue;
+				}
+				i++;
 			}
-			i++;
 		}
-		ensureConnectionHeader();
-		return writeRaw(Bytes.ofString(buildStatusAndHeaders()));
+		customFlags &= ~4;
+		if (out != null && out.len > 0 && !out.flush())
+			return false;
+		var headBuf = Bytes.alloc(estimateHeaderBytes());
+		var headLen = writeHeadInto(headBuf, 0, -1, true);
+		if (headLen >= 0)
+			return writeRawDirect(headBuf, 0, headLen);
+		var b = Bytes.ofString(buildStatusAndHeaders(-1, true));
+		return writeRawDirect(b, 0, b.length);
 	}
 
-	/**
-	 * Write one HTTP chunk to a chunked-transfer-encoded response.
-	 *
-	 * Format: `<hex-len>\r\n<data>\r\n`.  Empty chunks are a no-op
-	 * (writeChunk(emptyBytes) does NOT terminate the response — use
-	 * endChunked() for that).  Returns false on peer disconnect.
-	 */
 	public function writeChunk(data:Bytes):Bool {
-		if (data == null || data.length == 0) return true;
+		if (data == null || data.length == 0)
+			return true;
 		var hex = StringTools.hex(data.length).toLowerCase();
-		if (!writeRaw(Bytes.ofString(hex + "\r\n"))) return false;
-		if (!writeRawSlice(data, 0, data.length)) return false;
-		return writeRaw(Bytes.ofString("\r\n"));
+		if (!writeRawDirect(Bytes.ofString(hex + "\r\n"), 0, hex.length + 2))
+			return false;
+		if (!writeRawDirect(data, 0, data.length))
+			return false;
+		return writeRawDirect(Bytes.ofString("\r\n"), 0, 2);
 	}
 
-	/**
-	 * Finish a chunked-transfer-encoded response.  Sends the
-	 * terminating zero-length chunk: `0\r\n\r\n`.
-	 */
 	public function endChunked():Bool {
-		return writeRaw(Bytes.ofString("0\r\n\r\n"));
+		var endBytes = Bytes.ofString("0\r\n\r\n");
+		return writeRawDirect(endBytes, 0, endBytes.length);
 	}
 
-	/**
-	 * Convenience: send a chunked response by invoking the producer with
-	 * an emit callback.  Begins with chunked headers, calls producer to
-	 * emit chunks, ends with the terminating zero-chunk.
-	 *
-	 * Example:
-	 *   res.streamBody("application/json", emit -> {
-	 *     emit(Bytes.ofString("["));
-	 *     for (i in 0...rows.length) {
-	 *       if (i > 0) emit(Bytes.ofString(","));
-	 *       emit(Bytes.ofString(serialize(rows[i])));
-	 *     }
-	 *     emit(Bytes.ofString("]"));
-	 *   });
-	 */
 	public function streamBody(?contentType:String, producer:(emit:Bytes->Bool)->Void):Void {
-		if (!startChunked(contentType)) return;
+		if (!startChunked(contentType))
+			return;
 		producer(function(chunk:Bytes) return writeChunk(chunk));
 		endChunked();
 	}
 
-	/** Set the Connection header based on keep-alive if not already set */
-	function ensureConnectionHeader():Void {
-		if (!hasHeader("Connection")) {
-			setHeader("Connection", keepAlive ? "keep-alive" : "close");
+	function estimateHeaderBytes():Int {
+		var est = 256;
+		if (contentType != null)
+			est += HttpNative.strByteLen(contentType) + 16;
+		if (headerKeys != null) {
+			var i = 0;
+			while (i < headerCount) {
+				est += HttpNative.strByteLen(headerKeys[i]) + HttpNative.strByteLen(headerValues[i]) + 4;
+				i++;
+			}
 		}
+		return est;
 	}
 
-	/** Build the status line and headers as a string */
-	function buildStatusAndHeaders():String {
-		var s = 'HTTP/1.1 ${Std.string(statusCode)} ${HttpStatus.reason(statusCode)}\r\n';
-
-		var i = 0;
-		while (i < headerCount) {
-			s = s + headerKeys[i] + ": " + headerValues[i] + "\r\n";
-			i++;
+	function writeHeadInto(dst:Bytes, off:Int, bodyLen:Int, omitContentLength:Bool):Int {
+		var flags = customFlags;
+		if (omitContentLength)
+			flags |= 16;
+		var hasExtra = headerCount > 0;
+		if (hasExtra)
+			flags |= 32;
+		var reason:Null<String> = statusCode == 200 ? null : HttpStatus.reason(statusCode);
+		var pos = HttpNative.writeResponseHead(dst.getData(), off, statusCode, reason, contentType, bodyLen, keepAlive ? 1 : 0, flags);
+		if (pos < 0)
+			return -1;
+		if (hasExtra) {
+			var i = 0;
+			while (i < headerCount) {
+				pos = HttpNative.writeHeaderLine(dst.getData(), pos, headerKeys[i], headerValues[i]);
+				if (pos < 0)
+					return -1;
+				i++;
+			}
+			pos = HttpNative.writeCrlf(dst.getData(), pos);
 		}
-		if (!hasHeader("Date"))
-			s = s + "Date: " + w10.utils.Http.httpDate() + "\r\n";
+		return pos;
+	}
 
-		s = s + "\r\n";
-		return s;
+	function buildStatusAndHeaders(bodyLen:Int, omitContentLength:Bool):String {
+		var s = new StringBuf();
+		s.add("HTTP/1.1 ");
+		s.add(statusCode);
+		s.add(" ");
+		s.add(HttpStatus.reason(statusCode));
+		s.add("\r\n");
+		if ((customFlags & 1) == 0)
+			s.add("Server: Warp10\r\n");
+		if (contentType != null) {
+			s.add("Content-Type: ");
+			s.add(contentType);
+			s.add("\r\n");
+		}
+		if (!omitContentLength && (customFlags & 4) == 0 && bodyLen >= 0) {
+			s.add("Content-Length: ");
+			s.add(bodyLen);
+			s.add("\r\n");
+		}
+		if ((customFlags & 8) == 0) {
+			s.add(keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
+		}
+		if ((customFlags & 2) == 0) {
+			s.add("Date: ");
+			s.add(w10.utils.Http.httpDate());
+			s.add("\r\n");
+		}
+		if (headerKeys != null) {
+			var i = 0;
+			while (i < headerCount) {
+				s.add(headerKeys[i]);
+				s.add(": ");
+				s.add(headerValues[i]);
+				s.add("\r\n");
+				i++;
+			}
+		}
+		s.add("\r\n");
+		return s.toString();
 	}
 }
